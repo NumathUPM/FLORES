@@ -725,6 +725,27 @@ zmax =  5.0
       --jac RESULTS_eig/ --neq 5 --vars u v
   ```
 
+**Inactive DOFs (empty rows or columns).** A numerical Jacobian can contain
+DOFs without dynamics, typically the Dirichlet nodes: an **empty row**
+($`\mathrm{d}q_j/\mathrm{d}t = 0`$) or an **empty column** (perturbing $`q_j`$
+changes no residual, because the boundary condition resets it). Either makes
+$`\mathbf{A}`$ singular: each such DOF gives an exactly zero eigenvalue. In the
+resolvent this is a pole at $`\omega = 0`$, so the gain grows as
+$`\lambda_1^2 \propto 1/\omega^2`$ (the product $`\lambda_1^2\omega^2`$ is constant)
+and hides the physical peak; in the eigenvalue solver the zeros pollute the
+spectrum near the origin.
+
+The physical perturbation of those DOFs is zero, so both solvers impose a
+homogeneous Dirichlet condition (`[solver] pin_inactive_dofs = True`, default):
+the diagonal entry of each inactive DOF (zero, since its row or column is
+empty) is set to $`-\kappa\,m_j`$ with
+$`\kappa = 10^6 \max_{ij} |A_{ij}|/m_i`$. Its eigenvalue moves to $`-\kappa`$, far
+from any shift, and its response to forcing is $`O(1/\kappa)`$. Rows, columns and
+DOF numbering are unchanged, so domain reduction, the forcing matrix
+$`\mathbf{P}`$ and the `.pval` output are not affected. The log reports the number
+of empty rows and columns and of pinned DOFs. This applies to TAU and SOD2D;
+TAU Jacobians normally have no inactive DOFs, in which case nothing changes.
+
 **Adjoint modes with SOD2D.** With the generalised problem
 $`\mathbf{J}\hat{\boldsymbol{q}} = \sigma\mathbf{M}\hat{\boldsymbol{q}}`$ the left
 eigenvectors returned by the two-sided Krylov–Schur solve satisfy
@@ -1032,6 +1053,7 @@ adjoint      = True        # default False
 gen          = False       # default False: standard EVP A x = σ x  (TAU Jacobian volume scaling = 1)
                            # True: A x = σ M x                      (TAU Jacobian volume scaling = 0)
 sensitivity  = True        # default False; forces adjoint = True
+pin_inactive_dofs = True   # default: q = 0 on DOFs with an empty row/column of A
 
 [domain_reduction]
 enabled = True             # default False
@@ -1245,6 +1267,7 @@ tol                  = 1e-6     # default
 max_it               = 1000     # default
 adjoint              = True
 compute_sensitivity  = True     # forces adjoint = True
+pin_inactive_dofs    = True     # default: q = 0 on DOFs with an empty row/column of A
 
 [domain_reduction]
 enabled = True
@@ -1576,6 +1599,7 @@ Review of branch `miguel_dev`. Ordered by impact.
 | 32 | `tools/plot_pval_eigfunction.py` | `--neq` defined twice (argparse error at start-up). | One definition. |
 | 33 | installation scripts | `h5py` not installed; the Ubuntu script did not install scipy/netCDF4/matplotlib. | Installed by all three scripts. |
 | 24 | both solvers (SOD2D) | The mass matrix was taken as the identity, but SOD2D exports the unscaled Jacobian $`\partial\mathcal{R}/\partial\boldsymbol{q}`$ and the nodal volumes (`vols`) in the same file: eigenvalues, direct and adjoint modes, sensitivity and resolvent gains were those of $`\mathbf{J}`$ instead of the pencil $`(\mathbf{J},\mathbf{M})`$. | `vols` read as $`\mathbf{M}`$; eigensolver: generalised problem (`gen` forced to `True`); resolvent: $`\mathbf{A}=\mathbf{M}^{-1}\mathbf{J}`$. |
+| 34 | both solvers | DOFs with an empty row or column of the Jacobian (Dirichlet nodes of a finite-difference Jacobian, as in SOD2D) give exactly zero eigenvalues: the resolvent gain grew as $`1/\omega^2`$ over the whole sweep (observed on the SOD2D cylinder: $`\lambda_1^2\omega^2 \approx 6\cdot 10^{10}`$ from $`\omega = 0.005`$ to $`0.21`$) and hid the peak. | Homogeneous Dirichlet on those DOFs (`pin_inactive_dofs`, default `True`): diagonal set to $`-\kappa m_j`$. Checked on a synthetic SOD2D Jacobian with 30 empty columns and 30 empty rows: the zero eigenvalues disappear, eigenvalues match the problem with those DOFs removed to 6e-9 and resolvent gains to 1e-9. |
 
 ### 11.3 Validation of the fixes
 
