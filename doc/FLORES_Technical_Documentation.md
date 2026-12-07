@@ -617,8 +617,8 @@ The origin of the Jacobian is selected in the control file:
 simulator = tau      # default; or: sod2d
 ```
 
-The value is case-insensitive. **Only `eig_solver.py` reads this key**; the
-resolvent solver always expects TAU files.
+The value is case-insensitive. Both solvers read it (the resolvent only with
+`beta = 0`).
 
 #### 2.4.1 Differences between the two sources
 
@@ -627,11 +627,12 @@ resolvent solver always expects TAU files.
 | Jacobian file | `jac_file` (NetCDF, CSR, 1-based) | `jac_file` (HDF5, CSC, 0-based), or several `.hdf` files in `input_path` |
 | Reader | `openjacobian()` | `open_sod2d_jacobian()` / `open_split_sod2d_jacobian()` |
 | `neq` | read from the file (`neq` dimension) | DOFs / number of nodes (5 in practice) |
-| Mass matrix $`\mathbf{M}`$ | cell volumes from `vol_file` | **identity** (no volumes are exported) |
+| Mass matrix $`\mathbf{M}`$ | cell volumes from `vol_file` | nodal volumes, dataset `vols` of the Jacobian file (`sod2d_mass_dataset`) |
+| Jacobian scaling | depends on TAU's `Jacobian volume scaling` (0/1) | **never scaled**: SOD2D exports $`\partial\mathcal{R}/\partial\boldsymbol{q}`$, so the problem is always the generalised one $`\mathbf{J}\hat{\boldsymbol{q}} = \sigma\mathbf{M}\hat{\boldsymbol{q}}`$ (`gen` is forced to `True`) |
 | Coordinates | `coord_file` (`.coo` text file, one row per DOF) | `coord_file` = an HDF5 file with `node_coords` (one row per node, columns $`x, y, z`$) |
 | Variables in `.pval` | `rho, u, w, e[, turb1, turb2]` | `rho, u, v, w, e` |
 | `.coo` for post-processing | the TAU one | written by FLORES to `input_path/sod2d_dumpfile` |
-| Resolvent | supported | **not supported** |
+| Resolvent | supported | supported (`beta = 0`); the Jacobian is scaled to $`\mathbf{M}^{-1}\mathbf{J}`$ on reading |
 
 The Mach scaling $`1/(M_\infty\sqrt{\gamma})`$ is applied to both.
 
@@ -645,6 +646,14 @@ Each HDF5 file contains the datasets:
 | `row_ind` | Row index of each non-zero |
 | `values` | Value of each non-zero |
 | `node_coords` | Node coordinates, shape $`(N_\mathrm{nodes}, 3)`$ |
+| `vols` | Nodal volumes (lumped mass matrix), shape $`(N_\mathrm{nodes},)`$, repeated `neq` times on the diagonal of $`\mathbf{M}`$ |
+
+The mass dataset can be renamed with `[io] sod2d_mass_dataset`; if there is no
+`vols` and no name is given, the reader looks for the only 1-D dataset of length
+$`N_\mathrm{nodes}`$ or $`N_\mathrm{DOF}`$ and stops, listing the datasets of the
+file, if it finds none or several. In the split format the mass is read from
+every file: identical arrays are used as is, arrays that only hold their own
+nodes (zeros elsewhere) are summed.
 
 The number of equations is $`n_{eq} = N_\mathrm{DOF}/N_\mathrm{nodes}`$; the reader
 stops with an error if it is not an integer.
@@ -676,7 +685,8 @@ output_path    = ./RESULTS_eig/
 jac_file       = jacobian.hdf          # any .hdf of the Jacobian (single-file case)
 coord_file     = jacobian.hdf          # file with node_coords (any of the split files)
 sod2d_dumpfile = samg.matrix.coo       # default; written in input_path (JAC)
-# vol_file is not used
+# sod2d_mass_dataset = vols            # default
+# vol_file is not used: the mass is read from the Jacobian file
 
 [physics]
 mach = 0.1
@@ -688,7 +698,7 @@ shift_real = 0.0
 shift_imag = 1.0
 adjoint    = True
 sensitivity = True
-# gen has no effect on the result: M = I
+gen        = True    # forced to True for SOD2D (unscaled Jacobian)
 
 [domain_reduction]
 enabled = True
@@ -715,10 +725,18 @@ zmax =  5.0
       --jac RESULTS_eig/ --neq 5 --vars u v
   ```
 
-> ⚠️ **Open points for SOD2D** ([Chapter 11](#11-known-discrepancies-and-open-issues), items 24–27):
-> the mass matrix is the identity (there is a `TODO` about a factor 0.01 in
-> the code), it is not confirmed that the Mach scaling applies to SOD2D
-> Jacobians, and the resolvent does not support SOD2D.
+**Adjoint modes with SOD2D.** With the generalised problem
+$`\mathbf{J}\hat{\boldsymbol{q}} = \sigma\mathbf{M}\hat{\boldsymbol{q}}`$ the left
+eigenvectors returned by the two-sided Krylov–Schur solve satisfy
+$`\mathbf{J}^H\boldsymbol{p} = \sigma^*\mathbf{M}\boldsymbol{p}`$: they are
+exactly the adjoint modes in the $`\mathbf{M}`$ inner product (8)
+($`\hat{\boldsymbol{q}}^+ = \boldsymbol{p}`$), and the normalisation
+$`\langle\hat{\boldsymbol{q}}^+,\mathbf{M}\hat{\boldsymbol{q}}\rangle`$ used for the
+structural sensitivity is the consistent one ([§6.4](#64-adjoint-problem-two-sided-solve)).
+
+> ⚠️ **Open points for SOD2D** ([Chapter 11](#11-known-discrepancies-and-open-issues), items 25–27):
+> it is not confirmed that the Mach scaling applies to SOD2D Jacobians, and the
+> split format is inferred from the files.
 
 ---
 
@@ -1528,9 +1546,8 @@ Review of branch `miguel_dev`. Ordered by impact.
 | 8 | `resolvent_solver.py` | "Adjoint" operator $`\mathbf{P}^T\mathbf{M}^{-1}L^{-1}\mathbf{Q}L^{-H}\mathbf{P}`$ is not $`\mathbf{R}\mathbf{R}^\dagger`$. **Confirmed on a synthetic case:** at $`\omega = 0.5`$ the direct gains are 1.052, 0.667, 0.638 and the "adjoint" ones 1.651, 0.678, 0.619. | Redefine the adjoint operator (and the resolvent sensitivity that uses it). |
 | 9 | `resolvent_solver.py` | Energy norm $`\mathbf{Q}=\mathbf{M}`$ (not Chu). | Implement Chu (requires the base flow) or document it. |
 | 10 | `resolvent_solver.py` | $`\mathbf{P}`$ selects DOFs 1–2 (wrong for `beta ≠ 0`). | Choose the components according to `neq`/`beta`. |
-| 24 | `eig_solver.py` (SOD2D) | Mass matrix $`\mathbf{M}=\mathbf{I}`$: SOD2D does not export volumes. The code has a `TODO` about a factor 0.01 that used to multiply the identity. | Confirm the scaling of the SOD2D Jacobian (divided by the nodal mass or not), as for TAU's `Jacobian volume scaling`. |
 | 25 | `eig_solver.py` (SOD2D) | The Mach scaling $`1/(M_\infty\sqrt{\gamma})`$ of TAU is also applied to SOD2D. | Confirm SOD2D's non-dimensionalisation. |
-| 26 | `resolvent_solver.py` (SOD2D) | SOD2D support added (`simulator`, identity mass matrix, sign flip as in `eig_solver.py`, coordinates dumped to `input_path`). Only $`\beta=0`$ is supported (the spanwise compaction needs a multi-slice TAU Jacobian). The forcing acts on DOFs 1–2 (`u`, `v`: in-plane momentum), as for TAU in 2-D; the spanwise `w` (DOF 3) is not forced. | Extend to $`\beta\neq 0`$ and to forcing in `w` if 3-D analyses from SOD2D are needed. |
+| 26 | `resolvent_solver.py` (SOD2D) | SOD2D support added (`simulator`, mass from `vols` with $`\mathbf{A}=\mathbf{M}^{-1}\mathbf{J}`$, sign flip as in `eig_solver.py`, coordinates dumped to `input_path`). Only $`\beta=0`$ is supported (the spanwise compaction needs a multi-slice TAU Jacobian). The forcing acts on DOFs 1–2 (`u`, `v`: in-plane momentum), as for TAU in 2-D; the spanwise `w` (DOF 3) is not forced. | Extend to $`\beta\neq 0`$ and to forcing in `w` if 3-D analyses from SOD2D are needed. |
 | 27 | `input_output.py` (SOD2D) | The split format is inferred from the files (zeros in `col_ptr`, file-name order); a column with no non-zeros at the start of a file would be lost. | Have SOD2D write the global column range of each file. |
 
 ### 11.2 Fixed
@@ -1558,6 +1575,7 @@ Review of branch `miguel_dev`. Ordered by impact.
 | 31 | `eig_solver.py` (SOD2D) | With domain reduction the `.coo` dump had only the kept nodes, while the `.pval` files are on the full mesh: fields were plotted at the wrong nodes. | Full mesh dumped. |
 | 32 | `tools/plot_pval_eigfunction.py` | `--neq` defined twice (argparse error at start-up). | One definition. |
 | 33 | installation scripts | `h5py` not installed; the Ubuntu script did not install scipy/netCDF4/matplotlib. | Installed by all three scripts. |
+| 24 | both solvers (SOD2D) | The mass matrix was taken as the identity, but SOD2D exports the unscaled Jacobian $`\partial\mathcal{R}/\partial\boldsymbol{q}`$ and the nodal volumes (`vols`) in the same file: eigenvalues, direct and adjoint modes, sensitivity and resolvent gains were those of $`\mathbf{J}`$ instead of the pencil $`(\mathbf{J},\mathbf{M})`$. | `vols` read as $`\mathbf{M}`$; eigensolver: generalised problem (`gen` forced to `True`); resolvent: $`\mathbf{A}=\mathbf{M}^{-1}\mathbf{J}`$. |
 
 ### 11.3 Validation of the fixes
 
@@ -1576,6 +1594,15 @@ ranks, PETSc/SLEPc 3.26 (complex) and MUMPS:
 - the `beta ≠ 0` reduction was checked separately against a 7-slice
   block-tridiagonal operator (error 1e-15; the previous formula gave an error
   of order 10).
+
+The SOD2D mass matrix (item 24) was checked with a synthetic HDF5 Jacobian with
+strongly non-uniform `vols` (0.1–3.1), single file and split into 3 files:
+direct and adjoint modes are eigenvectors of the pencil $`(\mathbf{J},\mathbf{M})`$
+(residuals 1e-8 and 1e-10), the adjoint modes coincide with the dense left
+eigenvectors ($`1-\cos < 10^{-15}`$), $`\boldsymbol{y}_i^H\mathbf{M}\boldsymbol{x}_j`$
+is diagonal to 1e-12 and the sensitivity files are exact; the resolvent gains
+match the dense generalised reference to 1e-8. With the previous identity mass
+the residuals were of order 1 and the gains 60 % too low.
 
 SOD2D input was checked with synthetic HDF5 Jacobians (72 nodes, `neq = 5`),
 as a single file and split into 12 files:
