@@ -1389,8 +1389,13 @@ sensitivity).
   ones are drawn (default: all).
 - **SOD2D partitioned mesh (`--mesh MESH/back_facing_buffer-112.hdf`):** chosen
   by the `.hdf` extension (one piece per MPI rank). `load_sod2dmesh_partitioned()`
-  reads the linear hexahedra of the `/VTKHDF` group (`isLinealOutput`), takes
-  the faces lying on the lowest $`z`$ plane, splits them into triangles and
+  reads the hexahedra of the `/VTKHDF` group: linear ones (VTK 12/11, written
+  with `isLinealOutput = 1`) or Lagrange hexahedra of any order $`p`$ (VTK 72,
+  $`(p+1)^3`$ nodes per cell, written without `isLinealOutput`). A Lagrange
+  hexahedron is split into $`p^3`$ linear hexahedra with the VTK node numbering
+  (checked against VTK 9.7), so all the high-order nodes and the curved
+  geometry are used. It takes the faces lying on the lowest $`z`$ plane,
+  splits them into triangles and
   merges the nodes shared between ranks by coordinates. The body contour is the
   free boundary of that plane triangulation (it includes the outer domain
   boundary; use `--xlim`/`--ylim`). `--bound-ids` does not apply.

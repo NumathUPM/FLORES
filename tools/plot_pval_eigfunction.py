@@ -559,14 +559,76 @@ def load_sod2dmesh(path, bound_ids=None):
     return x, y, triang, contours, None
 
 
+def _lagrange_hex_index(i, j, k, p):
+    """
+    Position of node (i, j, k), 0 <= i, j, k <= p, in the connectivity of a
+    VTK Lagrange hexahedron of order p (VTK_LAGRANGE_HEXAHEDRON = 72).
+
+    Same numbering as vtkHigherOrderHexahedron::PointIndexFromIJK in VTK >= 9
+    (vertices, edges, faces, interior); checked against VTK 9.7 for p = 1..6.
+    """
+    ib = i in (0, p)
+    jb = j in (0, p)
+    kb = k in (0, p)
+    nb = ib + jb + kb
+    if nb == 3:                                          # vertex
+        return ((2 if j else 1) if i else (3 if j else 0)) + (4 if k else 0)
+    off = 8
+    if nb == 2:                                          # edge
+        if not ib:
+            return (i - 1) + (2 * (p - 1) if j else 0) + (4 * (p - 1) if k else 0) + off
+        if not jb:
+            return (j - 1) + ((p - 1) if i else 3 * (p - 1)) + (4 * (p - 1) if k else 0) + off
+        off += 8 * (p - 1)
+        return (k - 1) + (p - 1) * ((2 if j else 1) if i else (3 if j else 0)) + off
+    off += 12 * (p - 1)
+    if nb == 1:                                          # face
+        if ib:
+            return (j - 1) + (p - 1) * (k - 1) + ((p - 1) ** 2 if i else 0) + off
+        off += 2 * (p - 1) ** 2
+        if jb:
+            return (i - 1) + (p - 1) * (k - 1) + ((p - 1) ** 2 if j else 0) + off
+        off += 2 * (p - 1) ** 2
+        return (i - 1) + (p - 1) * (j - 1) + ((p - 1) ** 2 if k else 0) + off
+    off += 6 * (p - 1) ** 2                              # interior
+    return off + (i - 1) + (p - 1) * ((j - 1) + (p - 1) * (k - 1))
+
+
+def _hex_face_subquads(p):
+    """
+    For the 6 faces of a hexahedron of order p, return (face_nodes, subquads):
+    face_nodes are the (p+1)^2 connectivity positions of the face and
+    subquads the p^2 linear quads (cyclic node order) that subdivide it.
+    """
+    out = []
+    r = range(p + 1)
+    for axis in range(3):
+        for val in (0, p):
+            g = np.empty((p + 1, p + 1), dtype=np.int64)
+            for a in r:
+                for b in r:
+                    ijk = [a, b]
+                    ijk.insert(axis, val)
+                    g[a, b] = _lagrange_hex_index(*ijk, p)
+            q = np.stack((g[:-1, :-1], g[1:, :-1], g[1:, 1:], g[:-1, 1:]),
+                         axis=-1).reshape(-1, 4)
+            out.append((g.ravel(), q))
+    return out
+
+
 def load_sod2dmesh_partitioned(path):
     """
     Read a partitioned SOD2D mesh (.hdf, e.g. back_facing_buffer-112.hdf, one
-    piece per MPI rank) through its /VTKHDF group: linear hexahedra obtained
-    by subdividing the high-order elements (isLinealOutput).
+    piece per MPI rank) through its /VTKHDF group.
 
-    The lowest z plane is extracted: every hexahedron face lying on it gives a
-    quad, split into two triangles. The pieces of the different ranks are
+    Supported cells: linear hexahedra (VTK 12, VTK voxel 11) and Lagrange
+    hexahedra of any order p (VTK 72, (p+1)^3 nodes per cell), i.e. meshes
+    written with or without isLinealOutput. A Lagrange hexahedron of order p
+    is subdivided into p^3 linear hexahedra using the VTK node numbering, so
+    all the high-order nodes (and the curved geometry) are used.
+
+    The lowest z plane is extracted: every (sub)hexahedron face lying on it
+    gives a quad, split into two triangles. The pieces of the different ranks are
     merged by coordinates (nodes shared between ranks are duplicated in the
     file). The body contour is the free boundary of that 2D triangulation
     (edges used by one triangle), so it includes the outer domain boundary:
@@ -599,28 +661,37 @@ def load_sod2dmesh_partitioned(path):
     print(f"    cell types (VTK id: count) = "
           f"{dict(zip(utypes.tolist(), utcount.tolist()))}   "
           f"connectivity ids / cell = {ncon_r.sum() / max(ncel_r.sum(), 1):g}")
-    # 12 = VTK_HEXAHEDRON, 72 = VTK_LAGRANGE_HEXAHEDRON of order 1 (same 8
-    # corner nodes and order), 11 = VTK_VOXEL (same nodes, different order)
-    if not np.isin(utypes, (11, 12, 72)).all() or ncon_r.sum() != 8 * ncel_r.sum():
+    # 12 = VTK_HEXAHEDRON, 11 = VTK_VOXEL (8 nodes), 72 = VTK_LAGRANGE_HEXAHEDRON
+    # of order p with (p+1)^3 nodes (p = 1 has the same 8 corner nodes as 12)
+    npc = int(round(ncon_r.sum() / max(ncel_r.sum(), 1)))
+    p   = int(round(npc ** (1.0 / 3.0))) - 1
+    ok  = (np.isin(utypes, (11, 12, 72)).all()
+           and ncon_r.sum() == npc * ncel_r.sum()
+           and p >= 1 and (p + 1) ** 3 == npc
+           and (npc == 8 or np.all(utypes == 72)))
+    if not ok:
         raise ValueError(
-            "Only linear hexahedra (VTK type 12, 72 or 11, 8 nodes per cell) are "
-            f"supported. Found types {utypes.tolist()} and "
-            f"{ncon_r.sum() / max(ncel_r.sum(), 1):g} connectivity ids per "
-            "cell: the mesh must be written with isLinealOutput = 1")
+            "Only hexahedra are supported: linear (VTK type 12 or 11, 8 nodes "
+            "per cell) or Lagrange of order p (VTK type 72, (p+1)^3 nodes per "
+            f"cell), all of the same order. Found types {utypes.tolist()} and "
+            f"{ncon_r.sum() / max(ncel_r.sum(), 1):g} connectivity ids per cell")
+    if p > 1:
+        print(f"    Lagrange hexahedra of order p = {p}: each cell is split "
+              f"into {p ** 3} linear hexahedra")
 
     pstart = np.concatenate(([0], np.cumsum(npts_r)))
     cstart = np.concatenate(([0], np.cumsum(ncel_r)))
     nstart = np.concatenate(([0], np.cumsum(ncon_r)))
 
     # connectivity ids are local to each piece (VTKHDF); tolerate global ids
-    cells = np.empty((int(ncel_r.sum()), 8), dtype=np.int64)
+    cells = np.empty((int(ncel_r.sum()), npc), dtype=np.int64)
     for r in range(nranks):
         c = conn[nstart[r]:nstart[r + 1]]
         if r > 0 and c.size and c.min() >= pstart[r]:
             off = 0                         # already global
         else:
             off = pstart[r]
-        cells[cstart[r]:cstart[r + 1]] = (c + off).reshape(-1, 8)
+        cells[cstart[r]:cstart[r + 1]] = (c + off).reshape(-1, npc)
 
     # voxels (type 11) -> hexahedron node order
     vox = types == 11
@@ -632,14 +703,14 @@ def load_sod2dmesh_partitioned(path):
     ztol = 1e-6 * max(1.0, float(np.ptp(z)))
     on_plane = np.abs(z - zmin) <= ztol
 
-    # faces of a VTK hexahedron (cyclic node order)
-    faces = ([0, 1, 2, 3], [4, 5, 6, 7], [0, 1, 5, 4],
-             [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7])
+    # faces of the hexahedra lying on the plane, subdivided into p^2 linear
+    # quads (for p = 1 these are the 6 faces of a VTK hexahedron)
     quads = []
-    for fc in faces:
-        q = cells[:, fc]
-        quads.append(q[on_plane[q].all(axis=1)])
-    quads = np.vstack(quads)
+    for face_nodes, subq in _hex_face_subquads(p):
+        sel = on_plane[cells[:, face_nodes]].all(axis=1)
+        if sel.any():
+            quads.append(cells[sel][:, subq].reshape(-1, 4))
+    quads = np.vstack(quads) if quads else np.empty((0, 4), dtype=np.int64)
     if quads.shape[0] == 0:
         raise ValueError(f"No hexahedron face lies on the plane z={zmin}")
     print(f"    plane z = {zmin:.6g}: {quads.shape[0]} quads")
