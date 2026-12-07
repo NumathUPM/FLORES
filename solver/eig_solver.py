@@ -8,7 +8,7 @@ import sys, os
 import time
 import configparser
 
-from jac_red import domain_reduction
+from jac_red import domain_reduction, pin_inactive_dofs
 from save2pval import mode2pval, mode2pval3D
 from input_output import (openjacobian, read_coordinates, open_sod2d_jacobian,
                           read_sod2d_coordinates, dump_sod2d_coordinates,
@@ -85,6 +85,10 @@ def read_control_file(filepath):
             max_it          : EPS maximum iterations     (default: 15000)
             adjoint         : solve adjoint problem?     (default: False)
             gen             : generalised EVP (Ax=sMx)?  (default: False)
+            pin_inactive_dofs : impose q = 0 on the DOFs with an empty row or
+                              column of A (no dynamics, e.g. Dirichlet nodes
+                              of a finite-difference Jacobian); otherwise each
+                              gives a zero eigenvalue (default: True)
             sensitivity     : compute structural sensitivity?
                               requires adjoint=True (default: False)
 
@@ -147,6 +151,8 @@ def read_control_file(filepath):
     p['adjoint']     = cfg.getboolean('solver', 'adjoint',     fallback=False)
     p['gen']         = cfg.getboolean('solver', 'gen',         fallback=False)
     p['sensitivity'] = cfg.getboolean('solver', 'sensitivity', fallback=False)
+    p['pin_inactive_dofs'] = cfg.getboolean('solver', 'pin_inactive_dofs',
+                                            fallback=True)
 
     # [domain_reduction]
     p['dreduced'] = cfg.getboolean('domain_reduction', 'enabled', fallback=False)
@@ -615,6 +621,23 @@ def run_slices(params):
             coord = read_sod2d_coordinates(coofile, rlength, beta, neq)
             dump_sod2d_coordinates(sod2d_dumpfile, coord, neq)
     _t(comm, rank, 'Domain reduction', t0)
+
+    # ── DOFs without dynamics (empty row or column): homogeneous Dirichlet ───
+    if rank == 0:
+        if params['pin_inactive_dofs']:
+            amatrix, ner, nec, npin, kappa = pin_inactive_dofs(
+                amatrix, b_data if gen else None)
+            print(' Inactive DOFs (empty row: {0}, empty column: {1}): {2} '
+                  'pinned to zero (eigenvalue -> -{3:.3e})'.format(
+                      ner, nec, npin, kappa))
+        else:
+            _c = amatrix.tocsr()
+            print(' Inactive DOFs: {0} empty rows, {1} empty columns (not '
+                  'pinned: each gives a zero eigenvalue)'.format(
+                      int(np.sum(np.diff(_c.indptr) == 0)),
+                      int(np.sum(np.bincount(_c.indices,
+                                             minlength=_c.shape[1]) == 0))))
+            del _c
 
     # ── Assemble PETSc matrices ──────────────────────────────────────────────
     # Rank 0 sends each rank only the rows it owns (no full-matrix copies).

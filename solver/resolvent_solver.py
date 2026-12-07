@@ -8,7 +8,7 @@ import sys, os
 import time
 import gc
 import configparser
-from jac_red import domain_reduction
+from jac_red import domain_reduction, pin_inactive_dofs
 from save2pval import mode2pval
 from input_output import (openjacobian, read_coordinates, open_sod2d_jacobian,
                           read_sod2d_coordinates, dump_sod2d_coordinates,
@@ -86,6 +86,10 @@ def read_control_file(filepath):
             ncv                 : number of column vectors
             shift               : spectral shift (real)
             tol                 : EPS convergence tolerance (default: 1e-6)
+            pin_inactive_dofs   : impose q = 0 on the DOFs with an empty row or
+                                  column of A (no dynamics, e.g. Dirichlet
+                                  nodes); otherwise each gives a zero
+                                  eigenvalue and a 1/omega^2 gain (default: True)
             max_it              : EPS maximum iterations    (default: 1000)
             compute_sensitivity : True/False
 
@@ -142,6 +146,8 @@ def read_control_file(filepath):
     params['shift']               = cfg.getfloat  ('solver', 'shift')
     params['tol']                 = cfg.getfloat  ('solver', 'tol',    fallback=1e-6)
     params['max_it']              = cfg.getint    ('solver', 'max_it', fallback=1000)
+    params['pin_inactive_dofs']   = cfg.getboolean('solver', 'pin_inactive_dofs',
+                                                   fallback=True)
     params['adjoint']             = cfg.getboolean('solver', 'adjoint',             fallback=False)
     params['compute_sensitivity'] = cfg.getboolean('solver', 'compute_sensitivity', fallback=False)
 
@@ -594,18 +600,25 @@ def run_slices(params):
             amatrix = amatrix.tocsr()
             amatrix.data /= np.repeat(b_data.real, np.diff(amatrix.indptr))
 
-        # Empty rows/columns make L = i*w*I - A singular at w = 0
+        # Empty rows/columns of A are DOFs without dynamics (e.g. Dirichlet
+        # nodes of a finite-difference Jacobian): each gives a zero
+        # eigenvalue, i.e. a 1/omega^2 branch that hides the gain peak.
         _csr  = amatrix.tocsr()
         _ncol = int(np.count_nonzero(
             np.bincount(_csr.indices, minlength=_csr.shape[1]) == 0))
         _nrow = int(np.count_nonzero(np.diff(_csr.indptr) == 0))
         Print(' A: {0} empty columns, {1} empty rows (out of {2})'.format(
               _ncol, _nrow, _csr.shape[0]))
-        if (_ncol or _nrow) and any(abs(w) == 0 for w in listomegas):
-            Print(' WARNING: A has empty rows/columns and omega = 0 is in the '
-                  'frequency list: L = -A is singular at omega = 0. Use '
-                  'omega_start > 0.')
         del _csr
+        if params['pin_inactive_dofs']:
+            amatrix, _, _, _npin, _kappa = pin_inactive_dofs(amatrix)
+            if _npin:
+                Print(' {0} inactive DOFs pinned to zero (homogeneous '
+                      'Dirichlet; eigenvalue -> -{1:.3e})'.format(_npin, _kappa))
+        elif (_ncol or _nrow):
+            Print(' WARNING: A has empty rows/columns (pin_inactive_dofs = '
+                  'False): zero eigenvalues, the gain grows as 1/omega^2 and '
+                  'L = -A is singular at omega = 0.')
 
     A    = assemble_aij(comm, amatrix if rank == 0 else None, n)
     Print(' Assembled A (Jacobian)')

@@ -95,3 +95,49 @@ class domain_reduction(object):
         1-D array of length m
         """
         return np.asarray(V)[self.kept_idx]
+
+def pin_inactive_dofs(A, mass=None, kappa_factor=1.0e6):
+    """
+    Impose a homogeneous Dirichlet condition on the DOFs without dynamics.
+
+    A DOF whose row is empty (its equation is dq/dt = 0) or whose column is
+    empty (it influences no equation, e.g. a node reset by a boundary
+    condition when the Jacobian is computed by finite differences) gives an
+    exactly zero eigenvalue. That pole at omega = 0 makes the resolvent gain
+    grow as 1/omega^2 and hides any physical peak, and it pollutes the
+    spectrum near the origin. The physical perturbation of such a DOF is 0.
+
+    The diagonal entry of each inactive DOF (always 0 in the matrix, since
+    its row or column is empty) is set to -kappa*m_j, so its eigenvalue
+    moves to -kappa, far from the spectrum of interest, and its response to
+    any forcing is O(1/kappa). Rows, columns and DOF numbering are kept, so
+    domain reduction, the forcing matrix and the output are unchanged.
+
+    Parameters
+    ----------
+    A            : scipy sparse matrix (n x n), already scaled and signed
+    mass         : diagonal of M (length n) for the generalised problem
+                   A x = sigma M x; None for the standard problem (M = I)
+    kappa_factor : kappa = kappa_factor * max_ij |A_ij| / m_i
+
+    Returns
+    -------
+    A (csr, modified), n_empty_rows, n_empty_cols, n_pinned, kappa
+    """
+    from scipy.sparse import diags
+    A = A.tocsr()
+    n = A.shape[0]
+    empty_rows = np.diff(A.indptr) == 0
+    empty_cols = np.bincount(A.indices, minlength=n) == 0
+    inactive = empty_rows | empty_cols
+    m = np.ones(n) if mass is None else np.asarray(mass).real
+    if not inactive.any():
+        return A, 0, 0, 0, 0.0
+    rowscale = np.repeat(1.0 / m, np.diff(A.indptr))
+    scale = float(np.max(np.abs(A.data) * rowscale)) if A.nnz else 1.0
+    kappa = kappa_factor * max(scale, 1.0)
+    d = np.zeros(n, dtype=A.dtype)
+    d[inactive] = -kappa * m[inactive]
+    A = (A + diags(d, 0, shape=(n, n), format='csr')).tocsr()
+    return (A, int(empty_rows.sum()), int(empty_cols.sum()),
+            int(inactive.sum()), kappa)
