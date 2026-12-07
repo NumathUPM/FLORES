@@ -154,6 +154,95 @@ def open_split_sod2d_jacobian(input_path):
     return mjac, neq
 
 
+_SOD2D_JAC_DATASETS = ('col_ptr', 'row_ind', 'values', 'node_coords')
+
+
+def _sod2d_hdf_files(input_path, jacfile):
+    """The .hdf files of the Jacobian: all of them (split format) or one."""
+    hdfs = sorted([os.path.join(input_path, x) for x in os.listdir(input_path)
+                   if x.endswith('.hdf')], key=_natural_key)
+    if len(hdfs) > 1:
+        return hdfs
+    if os.path.isfile(jacfile):
+        return [jacfile]
+    return hdfs
+
+
+def read_sod2d_mass(input_path, jacfile, n, neq, dataset=None):
+    """
+    Read the (lumped, diagonal) mass matrix stored in the SOD2D Jacobian
+    file(s) and return its diagonal per DOF (length n).
+
+    SOD2D exports the Jacobian dR/dq without dividing by the mass, so the
+    eigenvalue problem is the generalised one  J q = sigma M q.
+
+    dataset : name of the HDF5 dataset holding the mass. If None, 'vols'
+              is used (the name SOD2D writes: one nodal volume/mass per
+              node); if there is no 'vols', it is detected: the 1-D
+              datasets other than col_ptr / row_ind / values / node_coords
+              whose length is the number of nodes (n / neq, nodal mass,
+              repeated neq times) or of DOFs (n).
+
+    Split format (several .hdf files): the dataset is read from every file.
+    If all files hold the same array it is used as is; if each file holds
+    only its own entries (the others are zero) they are summed.
+    """
+    h5py = _import_h5py()
+    files = _sod2d_hdf_files(input_path, jacfile)
+    numpoints = n // neq
+
+    with h5py.File(files[0], 'r') as f:
+        available = {k: f[k].shape for k in f.keys()
+                     if isinstance(f[k], h5py.Dataset)}
+    if dataset is None and 'vols' in available:
+        dataset = 'vols'
+    if dataset is None:
+        cands = [k for k, shp in available.items()
+                 if k not in _SOD2D_JAC_DATASETS
+                 and int(np.prod(shp)) in (numpoints, n)
+                 and sum(d > 1 for d in shp) <= 1]
+        if len(cands) != 1:
+            raise ValueError(
+                'Cannot identify the mass matrix in the SOD2D file {0}: {1} '
+                'candidate(s) {2}. Datasets in the file (name: shape): {3}. '
+                'Set [io] sod2d_mass_dataset to the right name.'.format(
+                    files[0], len(cands), cands, available))
+        dataset = cands[0]
+    elif dataset not in available:
+        raise ValueError('Dataset {0!r} not found in {1}. Datasets in the file '
+                         '(name: shape): {2}'.format(dataset, files[0], available))
+
+    arrays = []
+    for fn in files:
+        with h5py.File(fn, 'r') as f:
+            arrays.append(np.asarray(f[dataset][:], dtype=np.float64).ravel())
+    if any(a.size != arrays[0].size for a in arrays):
+        raise ValueError('Dataset {0!r} has different sizes in the split '
+                         'files'.format(dataset))
+    if all(np.array_equal(a, arrays[0]) for a in arrays):
+        mass = arrays[0]
+    else:
+        nz = np.array([a != 0 for a in arrays])
+        if (nz.sum(axis=0) > 1).any():
+            raise ValueError('Dataset {0!r} differs between the split files and '
+                             'their non-zero entries overlap: cannot assemble '
+                             'the mass matrix'.format(dataset))
+        mass = np.sum(arrays, axis=0)
+
+    if mass.size == numpoints:
+        mass = np.repeat(mass, neq)
+    elif mass.size != n:
+        raise ValueError('Mass dataset {0!r} has {1} entries; expected {2} '
+                         '(nodes) or {3} (DOFs)'.format(dataset, mass.size,
+                                                        numpoints, n))
+    if not np.all(mass > 0):
+        raise ValueError('Mass dataset {0!r} has {1} non-positive entries'
+                         .format(dataset, int(np.sum(mass <= 0))))
+    print(' SOD2D mass matrix: dataset {0!r} ({1} entries), min {2:.4e}, '
+          'max {3:.4e}'.format(dataset, mass.size, mass.min(), mass.max()))
+    return mass
+
+
 def filter_col_ptr(initial_col_ptr):
     """Drop the zero entries of a per-file col_ptr (columns not stored
     in that file, and the leading 0)."""

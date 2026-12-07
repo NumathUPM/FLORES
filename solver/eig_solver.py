@@ -12,6 +12,7 @@ from jac_red import domain_reduction
 from save2pval import mode2pval, mode2pval3D
 from input_output import (openjacobian, read_coordinates, open_sod2d_jacobian,
                           read_sod2d_coordinates, dump_sod2d_coordinates,
+                          read_sod2d_mass,
                           find_sod2d_coord_file, check_input_files)
 from mpi_utils import assemble_aij, assemble_diag, run_or_abort
 
@@ -61,6 +62,12 @@ def read_control_file(filepath):
                               input_path (the JAC directory) with the node
                               coordinates
                               (default: samg.matrix.coo)
+            sod2d_mass_dataset : SOD2D only: name of the HDF5 dataset with the
+                              (lumped) mass matrix in the Jacobian file. SOD2D
+                              does not scale the Jacobian by the mass, so the
+                              generalised problem J q = s M q is solved (gen is
+                              forced to True). Default: 'vols' (as written by
+                              SOD2D), else detected automatically
 
         [physics]
             mach            : Mach number
@@ -111,6 +118,8 @@ def read_control_file(filepath):
     p['vol_file']    = cfg.get('io', 'vol_file',   fallback='samg.matrix.vol').strip()
     p['coord_file']  = cfg.get('io', 'coord_file', fallback='samg.matrix.coo').strip()
     p['sod2d_dumpfile'] = cfg.get('io', 'sod2d_dumpfile', fallback='samg.matrix.coo').strip()
+    p['sod2d_mass_dataset'] = (cfg.get('io', 'sod2d_mass_dataset', fallback='').strip()
+                               or None)
     p['simulator']   = cfg.get('io', 'simulator', fallback='tau').replace(' ', '').lower()
     if p['simulator'] not in ('tau', 'sod2d'):
         raise ValueError("[io] simulator must be 'tau' or 'sod2d', got "
@@ -419,6 +428,14 @@ def run_slices(params):
 
     is_simulator_sod2d = (simulator == 'sod2d')
 
+    # SOD2D exports dR/dq without dividing by the mass: the eigenvalue
+    # problem is always the generalised one J q = sigma M q
+    if is_simulator_sod2d and not gen:
+        if rank == 0:
+            print(' WARNING: the SOD2D Jacobian is not scaled by the mass matrix;'
+                  ' solving the generalised problem (gen = True).')
+        gen = True
+
     # Sensitivity requires both direct and adjoint modes
     if sensitivity and not adjoint:
         if rank == 0:
@@ -520,9 +537,14 @@ def run_slices(params):
     Print(' Reading mass matrix and generating M')
     Print('')
     if is_simulator_sod2d:
-        # SOD2D: no cell volumes are exported, the mass matrix is the identity
-        # TODO had a 0.01 multiplying identity mat here - find out why
-        b_data = np.ones(nvars, dtype=np.complex128)
+        # SOD2D: the (lumped) mass matrix is stored in the Jacobian file
+        if rank == 0:
+            b_data = read_sod2d_mass(input_path, jacfile, nvars, neq,
+                                     params['sod2d_mass_dataset']
+                                     ).astype(np.complex128)
+        else:
+            b_data = np.empty(nvars, dtype=np.complex128)
+        comm.Bcast(b_data, root=0)
     else:
         if rank == 0:
             with open(volfile, 'r') as f:

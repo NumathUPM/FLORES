@@ -12,7 +12,8 @@ from jac_red import domain_reduction
 from save2pval import mode2pval
 from input_output import (openjacobian, read_coordinates, open_sod2d_jacobian,
                           read_sod2d_coordinates, dump_sod2d_coordinates,
-                          find_sod2d_coord_file, check_input_files)
+                          find_sod2d_coord_file, check_input_files,
+                          read_sod2d_mass)
 from mpi_utils import assemble_aij, assemble_diag, run_or_abort, ownership_ranges
 
 import petsc4py
@@ -61,6 +62,10 @@ def read_control_file(filepath):
             sod2d_dumpfile      : SOD2D only: name of the .coo file written in
                                   input_path with the node coordinates
                                   (default: samg.matrix.coo)
+            sod2d_mass_dataset  : SOD2D only: HDF5 dataset with the (lumped)
+                                  mass matrix in the Jacobian file (default:
+                                  'vols', else detected). The Jacobian is
+                                  scaled by M^-1 on reading.
 
         [physics]
             mach                : Mach number
@@ -110,6 +115,8 @@ def read_control_file(filepath):
                                     fallback='samg.matrix.coo').strip()
     params['sod2d_dumpfile'] = cfg.get('io', 'sod2d_dumpfile',
                                        fallback='samg.matrix.coo').strip()
+    params['sod2d_mass_dataset'] = (cfg.get('io', 'sod2d_mass_dataset',
+                                            fallback='').strip() or None)
     params['simulator']   = cfg.get('io', 'simulator',
                                     fallback='tau').replace(' ', '').lower()
     if params['simulator'] not in ('tau', 'sod2d'):
@@ -488,9 +495,15 @@ def run_slices(params):
     # ── Mass matrix ──────────────────────────────────────────────────────────
     t0 = time.time()
     if is_simulator_sod2d:
-        # SOD2D: no cell volumes are exported, the mass matrix is the identity
-        Print(' SOD2D: mass matrix = identity')
-        b_data = np.ones(n, dtype=np.complex128)
+        # SOD2D: the (lumped) mass matrix is stored in the Jacobian file
+        Print(' Reading SOD2D mass matrix')
+        if rank == 0:
+            b_data = read_sod2d_mass(input_path, jacfile, n, neq,
+                                     params['sod2d_mass_dataset']
+                                     ).astype(np.complex128)
+        else:
+            b_data = np.empty(n, dtype=np.complex128)
+        comm.Bcast(b_data, root=0)
     else:
         Print(' Reading mass matrix')
         if rank == 0:
@@ -572,6 +585,14 @@ def run_slices(params):
         # SOD2D Jacobian has the opposite sign to TAU's: flip it to follow
         # the TAU convention (same as eig_solver.py)
         amatrix.data *= fac * (-1.0 if is_simulator_sod2d else 1.0)
+        if is_simulator_sod2d:
+            # SOD2D exports dR/dq without dividing by the mass: use
+            # A = M^-1 J (row scaling), so that L = i*w*I - A, Q = M and M^-1
+            # are consistent, as for a TAU Jacobian with volume scaling = 1.
+            # (M is diagonal, so scaling the reduced matrix by the reduced
+            # diagonal is the same as reducing M^-1 J.)
+            amatrix = amatrix.tocsr()
+            amatrix.data /= np.repeat(b_data.real, np.diff(amatrix.indptr))
 
         # Empty rows/columns make L = i*w*I - A singular at w = 0
         _csr  = amatrix.tocsr()
