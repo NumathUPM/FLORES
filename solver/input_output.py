@@ -387,11 +387,30 @@ def check_input_files(simulator, input_path, jacfile, volfile=None,
                 "No SOD2D Jacobian: '{0}' does not exist and there are no "
                 ".hdf files in '{1}'.".format(jacfile, input_path))
     else:
+        if os.path.isfile(jacfile) and _is_sod2d_jacobian(jacfile):
+            raise ValueError(
+                "'{0}' is a SOD2D Jacobian (HDF5 with col_ptr/row_ind/values), "
+                "but the control file selects TAU input. Add 'simulator = sod2d' "
+                "to the [io] section.".format(jacfile))
         missing = [f for f in (jacfile, volfile, coofile)
                    if f is not None and not os.path.isfile(f)]
         if missing:
             raise FileNotFoundError(
                 "Input file(s) not found: " + ", ".join(missing))
+
+
+def _is_sod2d_jacobian(path):
+    """True if path is an HDF5 file with the datasets of a SOD2D Jacobian.
+    TAU Jacobians are NetCDF (classic, or NetCDF-4 without those datasets)."""
+    try:
+        with open(path, 'rb') as fh:
+            if fh.read(8) != b'\x89HDF\r\n\x1a\n':
+                return False
+        import h5py
+        with h5py.File(path, 'r') as f:
+            return all(k in f for k in ('col_ptr', 'row_ind', 'values'))
+    except Exception:
+        return False
 
 
 def find_sod2d_coord_file(coordfile, jacfile, input_path):
