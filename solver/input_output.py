@@ -243,6 +243,34 @@ def read_sod2d_mass(input_path, jacfile, n, neq, dataset=None):
     return mass
 
 
+def jacobian_mass_scaling_slope(A, mass, neq):
+    """
+    Slope of log(row size of A) versus log(nodal mass), used to tell whether
+    a Jacobian is already divided by the mass matrix.
+
+    A residual integrated over the control volume (not divided) has entries
+    ~ vol/h, growing with the node size: slope >= 0. A Jacobian already
+    divided by the mass, M^-1 dR/dq, has entries ~ 1/h (convection) to
+    1/h^2 (diffusion), larger in small cells: slope between about -0.5 and
+    -1 (vol ~ h^2 on a one-layer mesh).
+
+    A    : scipy sparse matrix (n x n)
+    mass : diagonal of M per DOF (length n)
+    Returns the slope (float), or nan if it cannot be computed.
+    """
+    A = A.tocsr()
+    n = A.shape[0]
+    rows = np.repeat(np.arange(n), np.diff(A.indptr))
+    rowsum = np.bincount(rows, weights=np.abs(A.data), minlength=n)
+    nn = n // neq
+    q = rowsum[:nn * neq].reshape(nn, neq).mean(axis=1)
+    v = np.asarray(mass).real[:nn * neq:neq]
+    ok = (q > 0) & (v > 0)
+    if ok.sum() < 10 or np.ptp(np.log(v[ok])) < 1e-6:
+        return float('nan')
+    return float(np.polyfit(np.log(v[ok]), np.log(q[ok]), 1)[0])
+
+
 def filter_col_ptr(initial_col_ptr):
     """Drop the zero entries of a per-file col_ptr (columns not stored
     in that file, and the leading 0)."""

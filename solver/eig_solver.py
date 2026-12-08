@@ -12,7 +12,7 @@ from jac_red import domain_reduction, pin_inactive_dofs
 from save2pval import mode2pval, mode2pval3D
 from input_output import (openjacobian, read_coordinates, open_sod2d_jacobian,
                           read_sod2d_coordinates, dump_sod2d_coordinates,
-                          read_sod2d_mass,
+                          read_sod2d_mass, jacobian_mass_scaling_slope,
                           find_sod2d_coord_file, check_input_files)
 from mpi_utils import assemble_aij, assemble_diag, run_or_abort
 
@@ -63,11 +63,19 @@ def read_control_file(filepath):
                               coordinates
                               (default: samg.matrix.coo)
             sod2d_mass_dataset : SOD2D only: name of the HDF5 dataset with the
-                              (lumped) mass matrix in the Jacobian file. SOD2D
-                              does not scale the Jacobian by the mass, so the
-                              generalised problem J q = s M q is solved (gen is
-                              forced to True). Default: 'vols' (as written by
-                              SOD2D), else detected automatically
+                              (lumped) mass matrix M in the Jacobian file.
+                              Default: 'vols' (as written by SOD2D), else
+                              detected automatically
+            sod2d_jacobian_scaled : SOD2D only: True (default) if the exported
+                              Jacobian is already divided by the mass,
+                              A = M^-1 dR/dq (checked on the cylinder case);
+                              False if it is dR/dq. In both cases the
+                              generalised problem J q = s M q is solved with
+                              J = M A (resp. dR/dq), so the left eigenvectors
+                              are the adjoint modes in the M inner product
+                              (gen is forced to True). The run prints the
+                              measured row-size/volume slope and warns if it
+                              contradicts this key
 
         [physics]
             mach            : Mach number
@@ -124,6 +132,8 @@ def read_control_file(filepath):
     p['sod2d_dumpfile'] = cfg.get('io', 'sod2d_dumpfile', fallback='samg.matrix.coo').strip()
     p['sod2d_mass_dataset'] = (cfg.get('io', 'sod2d_mass_dataset', fallback='').strip()
                                or None)
+    p['sod2d_jacobian_scaled'] = cfg.getboolean('io', 'sod2d_jacobian_scaled',
+                                                fallback=True)
     p['simulator']   = cfg.get('io', 'simulator', fallback='tau').replace(' ', '').lower()
     if p['simulator'] not in ('tau', 'sod2d'):
         raise ValueError("[io] simulator must be 'tau' or 'sod2d', got "
@@ -434,12 +444,13 @@ def run_slices(params):
 
     is_simulator_sod2d = (simulator == 'sod2d')
 
-    # SOD2D exports dR/dq without dividing by the mass: the eigenvalue
-    # problem is always the generalised one J q = sigma M q
+    # SOD2D: always solve the generalised problem J q = sigma M q with the
+    # nodal masses (vols), J = M A if the file holds A = M^-1 dR/dq. Its left
+    # eigenvectors are then the adjoint modes in the M inner product.
     if is_simulator_sod2d and not gen:
         if rank == 0:
-            print(' WARNING: the SOD2D Jacobian is not scaled by the mass matrix;'
-                  ' solving the generalised problem (gen = True).')
+            print(' NOTE: SOD2D input: solving the generalised problem '
+                  'J q = sigma M q with the nodal masses (gen = True).')
         gen = True
 
     # Sensitivity requires both direct and adjoint modes
@@ -548,6 +559,22 @@ def run_slices(params):
             b_data = read_sod2d_mass(input_path, jacfile, nvars, neq,
                                      params['sod2d_mass_dataset']
                                      ).astype(np.complex128)
+            scaled = params['sod2d_jacobian_scaled']
+            slope  = jacobian_mass_scaling_slope(amatrix, b_data, neq)
+            print(' SOD2D Jacobian: slope of log(row size) vs log(nodal mass) = '
+                  '{0:+.3f} ({1}); sod2d_jacobian_scaled = {2}'.format(
+                      slope, 'already divided by the mass' if slope < 0
+                      else 'not divided by the mass', scaled))
+            if np.isfinite(slope) and (slope < 0) != scaled:
+                print(' WARNING: the measured slope suggests '
+                      'sod2d_jacobian_scaled = {0}. Check [io] in the control '
+                      'file: with the wrong value the mass matrix is applied '
+                      'twice or not at all.'.format(slope < 0))
+            if scaled:
+                # J = M A: generalised problem with the same eigenvalues as A,
+                # left eigenvectors = M-adjoint modes
+                amatrix = amatrix.tocsr()
+                amatrix.data *= np.repeat(b_data.real, np.diff(amatrix.indptr))
         else:
             b_data = np.empty(nvars, dtype=np.complex128)
         comm.Bcast(b_data, root=0)
