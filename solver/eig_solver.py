@@ -62,20 +62,14 @@ def read_control_file(filepath):
                               input_path (the JAC directory) with the node
                               coordinates
                               (default: samg.matrix.coo)
-            sod2d_mass_dataset : SOD2D only: name of the HDF5 dataset with the
-                              (lumped) mass matrix M in the Jacobian file.
-                              Default: 'vols' (as written by SOD2D), else
-                              detected automatically
-            sod2d_jacobian_scaled : SOD2D only: True (default) if the exported
-                              Jacobian is already divided by the mass,
-                              A = M^-1 dR/dq (checked on the cylinder case);
-                              False if it is dR/dq. In both cases the
-                              generalised problem J q = s M q is solved with
-                              J = M A (resp. dR/dq), so the left eigenvectors
-                              are the adjoint modes in the M inner product
-                              (gen is forced to True). The run prints the
-                              measured row-size/volume slope and warns if it
-                              contradicts this key
+            SOD2D notes   : the mass matrix M is read from the dataset 'vols'
+                              of the Jacobian file. The exported Jacobian is
+                              already divided by the mass, A = M^-1 dR/dq
+                              (measured on the cylinder case; the run prints
+                              the row-size/volume slope as a check).
+                              gen = False: standard problem A q = s q.
+                              gen = True : generalised problem J q = s M q
+                              with J = M A (same eigenvalues).
 
         [physics]
             mach            : Mach number
@@ -130,10 +124,6 @@ def read_control_file(filepath):
     p['vol_file']    = cfg.get('io', 'vol_file',   fallback='samg.matrix.vol').strip()
     p['coord_file']  = cfg.get('io', 'coord_file', fallback='samg.matrix.coo').strip()
     p['sod2d_dumpfile'] = cfg.get('io', 'sod2d_dumpfile', fallback='samg.matrix.coo').strip()
-    p['sod2d_mass_dataset'] = (cfg.get('io', 'sod2d_mass_dataset', fallback='').strip()
-                               or None)
-    p['sod2d_jacobian_scaled'] = cfg.getboolean('io', 'sod2d_jacobian_scaled',
-                                                fallback=True)
     p['simulator']   = cfg.get('io', 'simulator', fallback='tau').replace(' ', '').lower()
     if p['simulator'] not in ('tau', 'sod2d'):
         raise ValueError("[io] simulator must be 'tau' or 'sod2d', got "
@@ -444,15 +434,6 @@ def run_slices(params):
 
     is_simulator_sod2d = (simulator == 'sod2d')
 
-    # SOD2D: always solve the generalised problem J q = sigma M q with the
-    # nodal masses (vols), J = M A if the file holds A = M^-1 dR/dq. Its left
-    # eigenvectors are then the adjoint modes in the M inner product.
-    if is_simulator_sod2d and not gen:
-        if rank == 0:
-            print(' NOTE: SOD2D input: solving the generalised problem '
-                  'J q = sigma M q with the nodal masses (gen = True).')
-        gen = True
-
     # Sensitivity requires both direct and adjoint modes
     if sensitivity and not adjoint:
         if rank == 0:
@@ -556,23 +537,19 @@ def run_slices(params):
     if is_simulator_sod2d:
         # SOD2D: the (lumped) mass matrix is stored in the Jacobian file
         if rank == 0:
-            b_data = read_sod2d_mass(input_path, jacfile, nvars, neq,
-                                     params['sod2d_mass_dataset']
+            b_data = read_sod2d_mass(input_path, jacfile, nvars, neq
                                      ).astype(np.complex128)
-            scaled = params['sod2d_jacobian_scaled']
-            slope  = jacobian_mass_scaling_slope(amatrix, b_data, neq)
+            # The SOD2D Jacobian is already divided by the mass (A = M^-1 dR/dq)
+            slope = jacobian_mass_scaling_slope(amatrix, b_data, neq)
             print(' SOD2D Jacobian: slope of log(row size) vs log(nodal mass) = '
-                  '{0:+.3f} ({1}); sod2d_jacobian_scaled = {2}'.format(
-                      slope, 'already divided by the mass' if slope < 0
-                      else 'not divided by the mass', scaled))
-            if np.isfinite(slope) and (slope < 0) != scaled:
-                print(' WARNING: the measured slope suggests '
-                      'sod2d_jacobian_scaled = {0}. Check [io] in the control '
-                      'file: with the wrong value the mass matrix is applied '
-                      'twice or not at all.'.format(slope < 0))
-            if scaled:
-                # J = M A: generalised problem with the same eigenvalues as A,
-                # left eigenvectors = M-adjoint modes
+                  '{0:+.3f} (expected < 0 for a Jacobian divided by the mass)'
+                  .format(slope))
+            if np.isfinite(slope) and slope >= 0:
+                print(' WARNING: the slope suggests that this Jacobian is NOT '
+                      'divided by the mass (dR/dq); FLORES assumes it is.')
+            if gen:
+                # generalised problem J q = sigma M q with J = M A: same
+                # eigenvalues as A, left eigenvectors = M-adjoint modes
                 amatrix = amatrix.tocsr()
                 amatrix.data *= np.repeat(b_data.real, np.diff(amatrix.indptr))
         else:
@@ -677,6 +654,8 @@ def run_slices(params):
 
     t0 = time.time()
     B = assemble_diag(b_data, n)
+    Bdiag, _ = B.createVecs()      # diag(M), same layout as A's vectors
+    B.getDiagonal(Bdiag)
     _t(comm, rank, 'PETSc matrix B assembly', t0)
 
     # ─────────────────────────────────────────────────────────────────────────
@@ -803,6 +782,12 @@ def run_slices(params):
                 # Right eigenvalue is λ; left eigenvector satisfies A^H y = λ* y
                 k = E_dir.getEigenpair(i, xr, xi)        # reuse xr/xi (right, not saved)
                 E_dir.getLeftEigenvector(i, yr, yi)       # adjoint mode
+                if not gen:
+                    # Standard problem A x = l x: the left eigenvector p is the
+                    # Euclidean adjoint. The adjoint in the M inner product
+                    # (the physical, mesh-independent field) is q+ = M^-1 p,
+                    # normalised with <q+, M q> = p^H q in the sensitivity.
+                    yr.pointwiseDivide(yr, Bdiag)
 
                 error = E_dir.computeError(i)
 

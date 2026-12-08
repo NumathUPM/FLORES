@@ -62,15 +62,11 @@ def read_control_file(filepath):
             sod2d_dumpfile      : SOD2D only: name of the .coo file written in
                                   input_path with the node coordinates
                                   (default: samg.matrix.coo)
-            sod2d_mass_dataset  : SOD2D only: HDF5 dataset with the (lumped)
-                                  mass matrix in the Jacobian file (default:
-                                  'vols', else detected).
-            sod2d_jacobian_scaled : SOD2D only: True (default) if the exported
-                                  Jacobian is already A = M^-1 dR/dq (used
-                                  as is); False if it is dR/dq (scaled by
-                                  M^-1 on reading). The run prints the
-                                  measured row-size/volume slope and warns
-                                  if it contradicts this key.
+            SOD2D notes         : the mass matrix M (Q = M, M^-1) is read from
+                                  the dataset 'vols' of the Jacobian file;
+                                  the exported Jacobian is already
+                                  A = M^-1 dR/dq and is used as is (the run
+                                  prints the row-size/volume slope as a check).
 
         [physics]
             mach                : Mach number
@@ -124,10 +120,6 @@ def read_control_file(filepath):
                                     fallback='samg.matrix.coo').strip()
     params['sod2d_dumpfile'] = cfg.get('io', 'sod2d_dumpfile',
                                        fallback='samg.matrix.coo').strip()
-    params['sod2d_mass_dataset'] = (cfg.get('io', 'sod2d_mass_dataset',
-                                            fallback='').strip() or None)
-    params['sod2d_jacobian_scaled'] = cfg.getboolean('io', 'sod2d_jacobian_scaled',
-                                                     fallback=True)
     params['simulator']   = cfg.get('io', 'simulator',
                                     fallback='tau').replace(' ', '').lower()
     if params['simulator'] not in ('tau', 'sod2d'):
@@ -511,8 +503,7 @@ def run_slices(params):
         # SOD2D: the (lumped) mass matrix is stored in the Jacobian file
         Print(' Reading SOD2D mass matrix')
         if rank == 0:
-            b_data = read_sod2d_mass(input_path, jacfile, n, neq,
-                                     params['sod2d_mass_dataset']
+            b_data = read_sod2d_mass(input_path, jacfile, n, neq
                                      ).astype(np.complex128)
         else:
             b_data = np.empty(n, dtype=np.complex128)
@@ -599,25 +590,15 @@ def run_slices(params):
         # the TAU convention (same as eig_solver.py)
         amatrix.data *= fac * (-1.0 if is_simulator_sod2d else 1.0)
         if is_simulator_sod2d:
-            # L = i*w*I - A, Q = M and M^-1 need A = M^-1 dR/dq, as for a TAU
-            # Jacobian with volume scaling = 1.
-            scaled = params['sod2d_jacobian_scaled']
-            slope  = jacobian_mass_scaling_slope(amatrix, b_data, neq)
+            # L = i*w*I - A, Q = M and M^-1 need A = M^-1 dR/dq, which is what
+            # SOD2D exports (as a TAU Jacobian with volume scaling = 1)
+            slope = jacobian_mass_scaling_slope(amatrix, b_data, neq)
             Print(' SOD2D Jacobian: slope of log(row size) vs log(nodal mass) = '
-                  '{0:+.3f} ({1}); sod2d_jacobian_scaled = {2}'.format(
-                      slope, 'already divided by the mass' if slope < 0
-                      else 'not divided by the mass', scaled))
-            if np.isfinite(slope) and (slope < 0) != scaled:
-                Print(' WARNING: the measured slope suggests '
-                      'sod2d_jacobian_scaled = {0}. Check [io] in the control '
-                      'file: with the wrong value the mass matrix is applied '
-                      'twice or not at all.'.format(slope < 0))
-            if not scaled:
-                # dR/dq -> A = M^-1 dR/dq (row scaling; M is diagonal, so
-                # scaling the reduced matrix by the reduced diagonal is the
-                # same as reducing M^-1 dR/dq)
-                amatrix = amatrix.tocsr()
-                amatrix.data /= np.repeat(b_data.real, np.diff(amatrix.indptr))
+                  '{0:+.3f} (expected < 0 for a Jacobian divided by the mass)'
+                  .format(slope))
+            if np.isfinite(slope) and slope >= 0:
+                Print(' WARNING: the slope suggests that this Jacobian is NOT '
+                      'divided by the mass (dR/dq); FLORES assumes it is.')
 
         # Empty rows/columns of A are DOFs without dynamics (e.g. Dirichlet
         # nodes of a finite-difference Jacobian): each gives a zero

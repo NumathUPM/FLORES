@@ -205,7 +205,7 @@ def read_sod2d_mass(input_path, jacfile, n, neq, dataset=None):
             raise ValueError(
                 'Cannot identify the mass matrix in the SOD2D file {0}: {1} '
                 'candidate(s) {2}. Datasets in the file (name: shape): {3}. '
-                'Set [io] sod2d_mass_dataset to the right name.'.format(
+                'Rename the mass dataset to vols.'.format(
                     files[0], len(cands), cands, available))
         dataset = cands[0]
     elif dataset not in available:
