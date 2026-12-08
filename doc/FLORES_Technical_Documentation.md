@@ -628,11 +628,11 @@ The value is case-insensitive. Both solvers read it (the resolvent only with
 | Reader | `openjacobian()` | `open_sod2d_jacobian()` / `open_split_sod2d_jacobian()` |
 | `neq` | read from the file (`neq` dimension) | DOFs / number of nodes (5 in practice) |
 | Mass matrix $`\mathbf{M}`$ | cell volumes from `vol_file` | nodal volumes, dataset `vols` of the Jacobian file (`sod2d_mass_dataset`) |
-| Jacobian scaling | depends on TAU's `Jacobian volume scaling` (0/1) | **never scaled**: SOD2D exports $`\partial\mathcal{R}/\partial\boldsymbol{q}`$, so the problem is always the generalised one $`\mathbf{J}\hat{\boldsymbol{q}} = \sigma\mathbf{M}\hat{\boldsymbol{q}}`$ (`gen` is forced to `True`) |
+| Jacobian scaling | depends on TAU's `Jacobian volume scaling` (0/1) | **already divided by the mass**: the file holds $`\mathbf{A}=\mathbf{M}^{-1}\partial\mathcal{R}/\partial\boldsymbol{q}`$ (`sod2d_jacobian_scaled = True`, default; measured on the cylinder case, see below). The eigenvalue solver solves $`\mathbf{J}\hat{\boldsymbol{q}} = \sigma\mathbf{M}\hat{\boldsymbol{q}}`$ with $`\mathbf{J} = \mathbf{M}\mathbf{A}`$ (`gen` forced to `True`) |
 | Coordinates | `coord_file` (`.coo` text file, one row per DOF) | `coord_file` = an HDF5 file with `node_coords` (one row per node, columns $`x, y, z`$) |
 | Variables in `.pval` | `rho, u, w, e[, turb1, turb2]` | `rho, u, v, w, e` |
 | `.coo` for post-processing | the TAU one | written by FLORES to `input_path/sod2d_dumpfile` |
-| Resolvent | supported | supported (`beta = 0`); the Jacobian is scaled to $`\mathbf{M}^{-1}\mathbf{J}`$ on reading |
+| Resolvent | supported | supported (`beta = 0`); uses $`\mathbf{A}`$ as is (divided by $`\mathbf{M}`$ on reading only if `sod2d_jacobian_scaled = False`) |
 
 The Mach scaling $`1/(M_\infty\sqrt{\gamma})`$ is applied to both.
 
@@ -686,6 +686,7 @@ jac_file       = jacobian.hdf          # any .hdf of the Jacobian (single-file c
 coord_file     = jacobian.hdf          # file with node_coords (any of the split files)
 sod2d_dumpfile = samg.matrix.coo       # default; written in input_path (JAC)
 # sod2d_mass_dataset = vols            # default
+# sod2d_jacobian_scaled = True         # default: file holds M^-1 dR/dq
 # vol_file is not used: the mass is read from the Jacobian file
 
 [physics]
@@ -698,7 +699,7 @@ shift_real = 0.0
 shift_imag = 1.0
 adjoint    = True
 sensitivity = True
-gen        = True    # forced to True for SOD2D (unscaled Jacobian)
+gen        = True    # forced to True for SOD2D (J = M A, M-adjoint modes)
 
 [domain_reduction]
 enabled = True
@@ -746,14 +747,34 @@ $`\mathbf{P}`$ and the `.pval` output are not affected. The log reports the numb
 of empty rows and columns and of pinned DOFs. This applies to TAU and SOD2D;
 TAU Jacobians normally have no inactive DOFs, in which case nothing changes.
 
-**Adjoint modes with SOD2D.** With the generalised problem
-$`\mathbf{J}\hat{\boldsymbol{q}} = \sigma\mathbf{M}\hat{\boldsymbol{q}}`$ the left
-eigenvectors returned by the two-sided Krylov–Schur solve satisfy
-$`\mathbf{J}^H\boldsymbol{p} = \sigma^*\mathbf{M}\boldsymbol{p}`$: they are
+**Is the SOD2D Jacobian divided by the mass?** It can be measured from the file.
+A residual integrated over the control volume has entries $`\sim \mathrm{vol}/h`$,
+which grow with the node size; a Jacobian already divided by the mass has entries
+$`\sim 1/h`$ (convection) to $`1/h^2`$ (diffusion), larger in small cells. On a
+one-layer mesh ($`\mathrm{vol}\propto h^2`$) the slope of
+$`\log(\text{row size})`$ versus $`\log(\mathrm{vol})`$ is $`\geq 0`$ in the first case
+and between about $`-0.5`$ and $`-1`$ in the second. For the SOD2D cylinder
+(`cylUpscale-24`, 88 898 nodes, one $`z`$ level) the slopes are $`-0.62`$ (row
+sums) and $`-0.77`$ (diagonal): **the exported Jacobian is already divided by
+the mass**. Both solvers print this slope at start-up and warn if it contradicts
+`sod2d_jacobian_scaled`: with the wrong value the mass is applied twice (spectrum
+artificially damped) or not at all.
+
+**Adjoint modes with SOD2D.** Since the file holds $`\mathbf{A}=\mathbf{M}^{-1}\partial\mathcal{R}/\partial\boldsymbol{q}`$,
+the eigenvalue solver multiplies its rows by the nodal masses and solves the
+generalised problem $`\mathbf{J}\hat{\boldsymbol{q}} = \sigma\mathbf{M}\hat{\boldsymbol{q}}`$
+with $`\mathbf{J}=\mathbf{M}\mathbf{A}`$. The eigenvalues are those of
+$`\mathbf{A}`$, and the left eigenvectors of the pencil satisfy
+$`\mathbf{J}^H\boldsymbol{y} = \sigma^*\mathbf{M}\boldsymbol{y}`$, i.e.
+$`\mathbf{M}^{-1}\mathbf{A}^H\mathbf{M}\boldsymbol{y} = \sigma^*\boldsymbol{y}`$: they are
 exactly the adjoint modes in the $`\mathbf{M}`$ inner product (8)
-($`\hat{\boldsymbol{q}}^+ = \boldsymbol{p}`$), and the normalisation
-$`\langle\hat{\boldsymbol{q}}^+,\mathbf{M}\hat{\boldsymbol{q}}\rangle`$ used for the
-structural sensitivity is the consistent one ([§6.4](#64-adjoint-problem-two-sided-solve)).
+($`\hat{\boldsymbol{q}}^+ = \boldsymbol{y} = \mathbf{M}^{-1}\boldsymbol{p}`$, with $`\boldsymbol{p}`$
+the Euclidean left eigenvector of $`\mathbf{A}`$). This is the adjoint field that
+does not depend on the mesh; the Euclidean $`\boldsymbol{p}`$ (what a standard
+solve with $`\mathbf{M}=\mathbf{I}`$ returns) is scaled by the nodal volume. The
+normalisation $`\langle\hat{\boldsymbol{q}}^+,\mathbf{M}\hat{\boldsymbol{q}}\rangle`$ used
+for the structural sensitivity is then the consistent one
+([§6.4](#64-adjoint-problem-two-sided-solve)).
 
 > ⚠️ **Open points for SOD2D** ([Chapter 11](#11-known-discrepancies-and-open-issues), items 25–27):
 > it is not confirmed that the Mach scaling applies to SOD2D Jacobians, and the
@@ -1598,7 +1619,7 @@ Review of branch `miguel_dev`. Ordered by impact.
 | 31 | `eig_solver.py` (SOD2D) | With domain reduction the `.coo` dump had only the kept nodes, while the `.pval` files are on the full mesh: fields were plotted at the wrong nodes. | Full mesh dumped. |
 | 32 | `tools/plot_pval_eigfunction.py` | `--neq` defined twice (argparse error at start-up). | One definition. |
 | 33 | installation scripts | `h5py` not installed; the Ubuntu script did not install scipy/netCDF4/matplotlib. | Installed by all three scripts. |
-| 24 | both solvers (SOD2D) | The mass matrix was taken as the identity, but SOD2D exports the unscaled Jacobian $`\partial\mathcal{R}/\partial\boldsymbol{q}`$ and the nodal volumes (`vols`) in the same file: eigenvalues, direct and adjoint modes, sensitivity and resolvent gains were those of $`\mathbf{J}`$ instead of the pencil $`(\mathbf{J},\mathbf{M})`$. | `vols` read as $`\mathbf{M}`$; eigensolver: generalised problem (`gen` forced to `True`); resolvent: $`\mathbf{A}=\mathbf{M}^{-1}\mathbf{J}`$. |
+| 24 | both solvers (SOD2D) | Mass matrix and Jacobian scaling. With $`\mathbf{M}=\mathbf{I}`$ the eigenvalues were right (the file holds $`\mathbf{M}^{-1}\partial\mathcal{R}/\partial\boldsymbol{q}`$) but the adjoint modes were the Euclidean ones, scaled by the nodal volume. An intermediate version read `vols` and assumed an unscaled Jacobian, applying the mass twice (artificially damped spectrum on the cylinder). | `vols` read as $`\mathbf{M}`$; `sod2d_jacobian_scaled` (default `True`, measured slope $`-0.62`$ on the cylinder); eigensolver: $`\mathbf{J}=\mathbf{M}\mathbf{A}`$ and generalised problem, giving the $`\mathbf{M}`$-adjoint; resolvent: $`\mathbf{A}`$ as is. Slope printed and checked at start-up. |
 | 34 | both solvers | DOFs with an empty row or column of the Jacobian (Dirichlet nodes of a finite-difference Jacobian, as in SOD2D) give exactly zero eigenvalues: the resolvent gain grew as $`1/\omega^2`$ over the whole sweep (observed on the SOD2D cylinder: $`\lambda_1^2\omega^2 \approx 6\cdot 10^{10}`$ from $`\omega = 0.005`$ to $`0.21`$) and hid the peak. | Homogeneous Dirichlet on those DOFs (`pin_inactive_dofs`, default `True`): diagonal set to $`-\kappa m_j`$. Checked on a synthetic SOD2D Jacobian with 30 empty columns and 30 empty rows: the zero eigenvalues disappear, eigenvalues match the problem with those DOFs removed to 6e-9 and resolvent gains to 1e-9. |
 
 ### 11.3 Validation of the fixes
@@ -1619,14 +1640,18 @@ ranks, PETSc/SLEPc 3.26 (complex) and MUMPS:
   block-tridiagonal operator (error 1e-15; the previous formula gave an error
   of order 10).
 
-The SOD2D mass matrix (item 24) was checked with a synthetic HDF5 Jacobian with
-strongly non-uniform `vols` (0.1–3.1), single file and split into 3 files:
-direct and adjoint modes are eigenvectors of the pencil $`(\mathbf{J},\mathbf{M})`$
-(residuals 1e-8 and 1e-10), the adjoint modes coincide with the dense left
-eigenvectors ($`1-\cos < 10^{-15}`$), $`\boldsymbol{y}_i^H\mathbf{M}\boldsymbol{x}_j`$
-is diagonal to 1e-12 and the sensitivity files are exact; the resolvent gains
-match the dense generalised reference to 1e-8. With the previous identity mass
-the residuals were of order 1 and the gains 60 % too low.
+The SOD2D mass matrix and scaling (item 24) were checked with synthetic HDF5
+Jacobians whose rows scale as $`\mathrm{vol}^{-1/2}`$ (like
+$`\mathbf{M}^{-1}\partial\mathcal{R}/\partial\boldsymbol{q}`$ on a one-layer mesh), written
+both scaled and unscaled ($`\mathbf{M}\mathbf{A}`$): the measured slopes are
+$`-0.51`$ and $`+0.49`$; with the matching `sod2d_jacobian_scaled` both give the
+eigenvalues of $`\mathbf{A}`$ (6e-9), adjoint modes satisfying
+$`\mathbf{A}^H\mathbf{M}\boldsymbol{y} = \sigma^*\mathbf{M}\boldsymbol{y}`$ (4e-10),
+$`\boldsymbol{y}_i^H\mathbf{M}\boldsymbol{x}_j`$ diagonal to 1e-12, exact sensitivity files
+and resolvent gains equal to the dense reference (1e-8); with the wrong value the
+eigenvalues are off by $`O(10)`$ and the warning is printed. The generalised
+solve itself (pencil $`(\mathbf{J},\mathbf{M})`$, single and split files) was checked
+against dense left eigenvectors ($`1-\cos < 10^{-15}`$).
 
 SOD2D input was checked with synthetic HDF5 Jacobians (72 nodes, `neq = 5`),
 as a single file and split into 12 files:
