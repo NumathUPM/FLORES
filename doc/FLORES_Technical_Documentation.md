@@ -627,12 +627,12 @@ The value is case-insensitive. Both solvers read it (the resolvent only with
 | Jacobian file | `jac_file` (NetCDF, CSR, 1-based) | `jac_file` (HDF5, CSC, 0-based), or several `.hdf` files in `input_path` |
 | Reader | `openjacobian()` | `open_sod2d_jacobian()` / `open_split_sod2d_jacobian()` |
 | `neq` | read from the file (`neq` dimension) | DOFs / number of nodes (5 in practice) |
-| Mass matrix $`\mathbf{M}`$ | cell volumes from `vol_file` | nodal volumes, dataset `vols` of the Jacobian file (`sod2d_mass_dataset`) |
-| Jacobian scaling | depends on TAU's `Jacobian volume scaling` (0/1) | **already divided by the mass**: the file holds $`\mathbf{A}=\mathbf{M}^{-1}\partial\mathcal{R}/\partial\boldsymbol{q}`$ (`sod2d_jacobian_scaled = True`, default; measured on the cylinder case, see below). The eigenvalue solver solves $`\mathbf{J}\hat{\boldsymbol{q}} = \sigma\mathbf{M}\hat{\boldsymbol{q}}`$ with $`\mathbf{J} = \mathbf{M}\mathbf{A}`$ (`gen` forced to `True`) |
+| Mass matrix $`\mathbf{M}`$ | cell volumes from `vol_file` | nodal volumes, dataset `vols` of the Jacobian file |
+| Jacobian scaling | depends on TAU's `Jacobian volume scaling` (0/1) | **already divided by the mass**: the file holds $`\mathbf{A}=\mathbf{M}^{-1}\partial\mathcal{R}/\partial\boldsymbol{q}`$ (measured on the cylinder case, see below). Eigenvalue solver: `gen = False` solves $`\mathbf{A}\hat{\boldsymbol{q}} = \sigma\hat{\boldsymbol{q}}`$, `gen = True` solves $`\mathbf{J}\hat{\boldsymbol{q}} = \sigma\mathbf{M}\hat{\boldsymbol{q}}`$ with $`\mathbf{J} = \mathbf{M}\mathbf{A}`$; same eigenvalues and same adjoint modes |
 | Coordinates | `coord_file` (`.coo` text file, one row per DOF) | `coord_file` = an HDF5 file with `node_coords` (one row per node, columns $`x, y, z`$) |
 | Variables in `.pval` | `rho, u, w, e[, turb1, turb2]` | `rho, u, v, w, e` |
 | `.coo` for post-processing | the TAU one | written by FLORES to `input_path/sod2d_dumpfile` |
-| Resolvent | supported | supported (`beta = 0`); uses $`\mathbf{A}`$ as is (divided by $`\mathbf{M}`$ on reading only if `sod2d_jacobian_scaled = False`) |
+| Resolvent | supported | supported (`beta = 0`); uses $`\mathbf{A}`$ as is |
 
 The Mach scaling $`1/(M_\infty\sqrt{\gamma})`$ is applied to both.
 
@@ -648,8 +648,7 @@ Each HDF5 file contains the datasets:
 | `node_coords` | Node coordinates, shape $`(N_\mathrm{nodes}, 3)`$ |
 | `vols` | Nodal volumes (lumped mass matrix), shape $`(N_\mathrm{nodes},)`$, repeated `neq` times on the diagonal of $`\mathbf{M}`$ |
 
-The mass dataset can be renamed with `[io] sod2d_mass_dataset`; if there is no
-`vols` and no name is given, the reader looks for the only 1-D dataset of length
+If there is no `vols` dataset, the reader looks for the only 1-D dataset of length
 $`N_\mathrm{nodes}`$ or $`N_\mathrm{DOF}`$ and stops, listing the datasets of the
 file, if it finds none or several. In the split format the mass is read from
 every file: identical arrays are used as is, arrays that only hold their own
@@ -685,8 +684,6 @@ output_path    = ./RESULTS_eig/
 jac_file       = jacobian.hdf          # any .hdf of the Jacobian (single-file case)
 coord_file     = jacobian.hdf          # file with node_coords (any of the split files)
 sod2d_dumpfile = samg.matrix.coo       # default; written in input_path (JAC)
-# sod2d_mass_dataset = vols            # default
-# sod2d_jacobian_scaled = True         # default: file holds M^-1 dR/dq
 # vol_file is not used: the mass is read from the Jacobian file
 
 [physics]
@@ -699,7 +696,7 @@ shift_real = 0.0
 shift_imag = 1.0
 adjoint    = True
 sensitivity = True
-gen        = True    # forced to True for SOD2D (J = M A, M-adjoint modes)
+gen        = False   # standard A q = s q; True: (M A) q = s M q (same results)
 
 [domain_reduction]
 enabled = True
@@ -756,25 +753,33 @@ $`\log(\text{row size})`$ versus $`\log(\mathrm{vol})`$ is $`\geq 0`$ in the fir
 and between about $`-0.5`$ and $`-1`$ in the second. For the SOD2D cylinder
 (`cylUpscale-24`, 88 898 nodes, one $`z`$ level) the slopes are $`-0.62`$ (row
 sums) and $`-0.77`$ (diagonal): **the exported Jacobian is already divided by
-the mass**. Both solvers print this slope at start-up and warn if it contradicts
-`sod2d_jacobian_scaled`: with the wrong value the mass is applied twice (spectrum
-artificially damped) or not at all.
+the mass**, and FLORES treats it as such. Both solvers print this slope at
+start-up and warn if it is positive (a Jacobian not divided by the mass would get
+no mass at all; one divided twice gives an artificially damped spectrum, as
+happened with an intermediate version that read `vols` as if the Jacobian were
+unscaled).
 
-**Adjoint modes with SOD2D.** Since the file holds $`\mathbf{A}=\mathbf{M}^{-1}\partial\mathcal{R}/\partial\boldsymbol{q}`$,
-the eigenvalue solver multiplies its rows by the nodal masses and solves the
-generalised problem $`\mathbf{J}\hat{\boldsymbol{q}} = \sigma\mathbf{M}\hat{\boldsymbol{q}}`$
-with $`\mathbf{J}=\mathbf{M}\mathbf{A}`$. The eigenvalues are those of
-$`\mathbf{A}`$, and the left eigenvectors of the pencil satisfy
-$`\mathbf{J}^H\boldsymbol{y} = \sigma^*\mathbf{M}\boldsymbol{y}`$, i.e.
-$`\mathbf{M}^{-1}\mathbf{A}^H\mathbf{M}\boldsymbol{y} = \sigma^*\boldsymbol{y}`$: they are
-exactly the adjoint modes in the $`\mathbf{M}`$ inner product (8)
-($`\hat{\boldsymbol{q}}^+ = \boldsymbol{y} = \mathbf{M}^{-1}\boldsymbol{p}`$, with $`\boldsymbol{p}`$
-the Euclidean left eigenvector of $`\mathbf{A}`$). This is the adjoint field that
-does not depend on the mesh; the Euclidean $`\boldsymbol{p}`$ (what a standard
-solve with $`\mathbf{M}=\mathbf{I}`$ returns) is scaled by the nodal volume. The
-normalisation $`\langle\hat{\boldsymbol{q}}^+,\mathbf{M}\hat{\boldsymbol{q}}\rangle`$ used
-for the structural sensitivity is then the consistent one
-([§6.4](#64-adjoint-problem-two-sided-solve)).
+**Adjoint modes with SOD2D (and with any Jacobian divided by the mass).** The
+physical adjoint is the adjoint in the $`\mathbf{M}`$ inner product (8),
+$`\mathbf{M}^{-1}\mathbf{A}^H\mathbf{M}\,\hat{\boldsymbol{q}}^+ = \sigma^*\hat{\boldsymbol{q}}^+`$,
+i.e. $`\hat{\boldsymbol{q}}^+ = \mathbf{M}^{-1}\boldsymbol{p}`$ where $`\boldsymbol{p}`$ is the
+Euclidean left eigenvector of $`\mathbf{A}`$ ($`\mathbf{A}^H\boldsymbol{p} = \sigma^*\boldsymbol{p}`$).
+It is the field that does not depend on the mesh; $`\boldsymbol{p}`$ is scaled by the
+nodal volume. Both settings of `gen` write $`\hat{\boldsymbol{q}}^+`$:
+
+- `gen = False` (standard problem with $`\mathbf{A}`$): the two-sided solve returns
+  $`\boldsymbol{p}`$, and the solver divides it by the mass before writing
+  `eiga_N.pval` and computing the sensitivity;
+- `gen = True`: the rows of $`\mathbf{A}`$ are multiplied by the nodal masses,
+  $`\mathbf{J}=\mathbf{M}\mathbf{A}`$, and the generalised problem
+  $`\mathbf{J}\hat{\boldsymbol{q}} = \sigma\mathbf{M}\hat{\boldsymbol{q}}`$ is solved; its left
+  eigenvectors ($`\mathbf{J}^H\boldsymbol{y} = \sigma^*\mathbf{M}\boldsymbol{y}`$) are directly
+  $`\hat{\boldsymbol{q}}^+`$.
+
+The normalisation $`\langle\hat{\boldsymbol{q}}^+,\mathbf{M}\hat{\boldsymbol{q}}\rangle = \boldsymbol{p}^H\hat{\boldsymbol{q}}`$
+used for the structural sensitivity is then the consistent one
+([§6.4](#64-adjoint-problem-two-sided-solve)). The two settings give the same
+eigenvalues, adjoint fields and sensitivity (checked to machine precision).
 
 > ⚠️ **Open points for SOD2D** ([Chapter 11](#11-known-discrepancies-and-open-issues), items 25–27):
 > it is not confirmed that the Mach scaling applies to SOD2D Jacobians, and the
@@ -1583,9 +1588,7 @@ Review of branch `miguel_dev`. Ordered by impact.
 | # | Location | Description | Suggestion |
 |---|---|---|---|
 | 3 | both solvers | Whether the Jacobian is divided by the volume depends on TAU's `Jacobian volume scaling (0/1)`, which FLORES cannot detect. The resolvent only supports `1`; the eigensolver relies on the user setting `gen` to match. Mismatches fail silently. | Add a `[physics] jacobian_volume_scaling = 0/1` key. If `0`, scale the rows of $`\mathbf{A}`$ by $`\mathbf{M}^{-1}`$ on read, so both solvers always work with $`\mathbf{M}^{-1}\mathbf{J}`$ and `gen` is no longer needed. |
-| 4 | `eig_solver.py` | Adjoint modes written as $`\boldsymbol{p}`$; with scaling `1` + `gen = False` the $`\mathbf{M}`$-adjoint is $`\mathbf{M}^{-1}\boldsymbol{p}`$. | Apply $`\mathbf{M}^{-1}`$ before writing `eiga_N.pval` (and before the sensitivity). |
 | 5 | `eig_solver.py` | Sensitivity per DOF, not per node (Frobenius norm). | Compute per node $`\Vert q^+\Vert \Vert q\Vert `$ (velocity) and write one scalar field. |
-| 6 | `eig_solver.py` | Normalisation $`p^H\mathbf{B}q`$ is correct only for scaling `0` + `gen = True`; with scaling `1` + `gen = False` it should be $`p^Hq`$. | Becomes automatic with the fix for #3 + #4 ($`\hat q^+=\mathbf{M}^{-1}p`$, $`\langle\hat q^+,\mathbf{M}\hat q\rangle`$). |
 | 7 | `eig_solver.py` | Direct/adjoint pairing after separate duplicate filtering. | Pair by EPS index before filtering. |
 | 8 | `resolvent_solver.py` | "Adjoint" operator $`\mathbf{P}^T\mathbf{M}^{-1}L^{-1}\mathbf{Q}L^{-H}\mathbf{P}`$ is not $`\mathbf{R}\mathbf{R}^\dagger`$. **Confirmed on a synthetic case:** at $`\omega = 0.5`$ the direct gains are 1.052, 0.667, 0.638 and the "adjoint" ones 1.651, 0.678, 0.619. | Redefine the adjoint operator (and the resolvent sensitivity that uses it). |
 | 9 | `resolvent_solver.py` | Energy norm $`\mathbf{Q}=\mathbf{M}`$ (not Chu). | Implement Chu (requires the base flow) or document it. |
@@ -1619,7 +1622,8 @@ Review of branch `miguel_dev`. Ordered by impact.
 | 31 | `eig_solver.py` (SOD2D) | With domain reduction the `.coo` dump had only the kept nodes, while the `.pval` files are on the full mesh: fields were plotted at the wrong nodes. | Full mesh dumped. |
 | 32 | `tools/plot_pval_eigfunction.py` | `--neq` defined twice (argparse error at start-up). | One definition. |
 | 33 | installation scripts | `h5py` not installed; the Ubuntu script did not install scipy/netCDF4/matplotlib. | Installed by all three scripts. |
-| 24 | both solvers (SOD2D) | Mass matrix and Jacobian scaling. With $`\mathbf{M}=\mathbf{I}`$ the eigenvalues were right (the file holds $`\mathbf{M}^{-1}\partial\mathcal{R}/\partial\boldsymbol{q}`$) but the adjoint modes were the Euclidean ones, scaled by the nodal volume. An intermediate version read `vols` and assumed an unscaled Jacobian, applying the mass twice (artificially damped spectrum on the cylinder). | `vols` read as $`\mathbf{M}`$; `sod2d_jacobian_scaled` (default `True`, measured slope $`-0.62`$ on the cylinder); eigensolver: $`\mathbf{J}=\mathbf{M}\mathbf{A}`$ and generalised problem, giving the $`\mathbf{M}`$-adjoint; resolvent: $`\mathbf{A}`$ as is. Slope printed and checked at start-up. |
+| 24 | both solvers (SOD2D) | Mass matrix and Jacobian scaling. With $`\mathbf{M}=\mathbf{I}`$ the eigenvalues were right (the file holds $`\mathbf{M}^{-1}\partial\mathcal{R}/\partial\boldsymbol{q}`$) but the adjoint modes were the Euclidean ones, scaled by the nodal volume. An intermediate version read `vols` and assumed an unscaled Jacobian, applying the mass twice (artificially damped spectrum on the cylinder). | `vols` read as $`\mathbf{M}`$; Jacobian treated as $`\mathbf{A}=\mathbf{M}^{-1}\partial\mathcal{R}/\partial\boldsymbol{q}`$ (measured slope $`-0.62`$ on the cylinder, printed and checked at start-up); eigensolver: `gen = True` uses $`\mathbf{J}=\mathbf{M}\mathbf{A}`$, `gen = False` uses $`\mathbf{A}`$; resolvent: $`\mathbf{A}`$ as is. |
+| 4, 6 | `eig_solver.py` | With `gen = False` (standard problem with a Jacobian divided by the volumes: TAU with volume scaling 1, SOD2D) the adjoint modes were the Euclidean left eigenvectors $`\boldsymbol{p}`$ and the sensitivity was normalised with $`\boldsymbol{p}^H\mathbf{M}\hat{\boldsymbol{q}}`$. | $`\hat{\boldsymbol{q}}^+ = \mathbf{M}^{-1}\boldsymbol{p}`$ written and used in the sensitivity, normalised with $`\boldsymbol{p}^H\hat{\boldsymbol{q}}`$: `gen = False` and `gen = True` give the same adjoint fields and sensitivity. |
 | 34 | both solvers | DOFs with an empty row or column of the Jacobian (Dirichlet nodes of a finite-difference Jacobian, as in SOD2D) give exactly zero eigenvalues: the resolvent gain grew as $`1/\omega^2`$ over the whole sweep (observed on the SOD2D cylinder: $`\lambda_1^2\omega^2 \approx 6\cdot 10^{10}`$ from $`\omega = 0.005`$ to $`0.21`$) and hid the peak. | Homogeneous Dirichlet on those DOFs (`pin_inactive_dofs`, default `True`): diagonal set to $`-\kappa m_j`$. Checked on a synthetic SOD2D Jacobian with 30 empty columns and 30 empty rows: the zero eigenvalues disappear, eigenvalues match the problem with those DOFs removed to 6e-9 and resolvent gains to 1e-9. |
 
 ### 11.3 Validation of the fixes
@@ -1644,12 +1648,12 @@ The SOD2D mass matrix and scaling (item 24) were checked with synthetic HDF5
 Jacobians whose rows scale as $`\mathrm{vol}^{-1/2}`$ (like
 $`\mathbf{M}^{-1}\partial\mathcal{R}/\partial\boldsymbol{q}`$ on a one-layer mesh), written
 both scaled and unscaled ($`\mathbf{M}\mathbf{A}`$): the measured slopes are
-$`-0.51`$ and $`+0.49`$; with the matching `sod2d_jacobian_scaled` both give the
-eigenvalues of $`\mathbf{A}`$ (6e-9), adjoint modes satisfying
-$`\mathbf{A}^H\mathbf{M}\boldsymbol{y} = \sigma^*\mathbf{M}\boldsymbol{y}`$ (4e-10),
-$`\boldsymbol{y}_i^H\mathbf{M}\boldsymbol{x}_j`$ diagonal to 1e-12, exact sensitivity files
-and resolvent gains equal to the dense reference (1e-8); with the wrong value the
-eigenvalues are off by $`O(10)`$ and the warning is printed. The generalised
+$`-0.51`$ and $`+0.49`$. With the scaled file, `gen = False` and `gen = True` both
+give the eigenvalues of $`\mathbf{A}`$ (6e-9), adjoint modes satisfying
+$`\mathbf{A}^H\mathbf{M}\boldsymbol{y} = \sigma^*\mathbf{M}\boldsymbol{y}`$ (1e-9),
+$`\boldsymbol{y}_i^H\mathbf{M}\boldsymbol{x}_j`$ diagonal to 1e-12 and exact sensitivity files;
+the adjoint fields and sensitivities of the two settings coincide to machine
+precision, and the resolvent gains equal the dense reference (1e-8). The generalised
 solve itself (pencil $`(\mathbf{J},\mathbf{M})`$, single and split files) was checked
 against dense left eigenvectors ($`1-\cos < 10^{-15}`$).
 

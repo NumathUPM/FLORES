@@ -171,10 +171,11 @@ The eigenvalue solver can also read Jacobians exported by SOD2D (HDF5,
 `coord_file` to the `.hdf` file (with several `.hdf` files in `input_path`
 the Jacobian is read in the split parallel format). SOD2D exports the
 Jacobian already divided by the mass (A = M^-1 dR/dq) and the nodal volumes
-in the dataset `vols` of the same file (`sod2d_jacobian_scaled = True`, the
-default; the run prints a check). The eigenvalue solver solves the
-generalised problem (M A) q = s M q, whose left eigenvectors are the adjoint
-modes in the mass inner product (`gen` is forced to `True`). The node coordinates are written to
+in the dataset `vols` of the same file (the run prints a check). With
+`gen = False` the eigenvalue solver solves A q = s q, with `gen = True` the
+generalised problem (M A) q = s M q; both give the same eigenvalues and the
+adjoint modes in the mass inner product (M^-1 times the left eigenvector
+of A). The node coordinates are written to
 `JAC/samg.matrix.coo` (i.e. `input_path`) for post-processing. The resolvent
 solver accepts the same `simulator = sod2d` (only with `beta = 0`). See chapter 2.4 of the
 [technical documentation](doc/FLORES_Technical_Documentation.md).
